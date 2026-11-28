@@ -12,9 +12,9 @@ tags: [architecture, design, linux, cpp]
 
 **Status:** Planned. This document describes the intended implementation; the application and its dependencies are not yet provided.
 
-Process Monitor is a read-only Linux system-monitoring dashboard. A C++ application samples system and process data, serves it as JSON, and provides a browser interface. The initial goal is a useful local alternative to a subset of Task Manager, not a complete replacement.
+Process Monitor is a planned, read-only Linux system-monitoring dashboard and a local alternative to a subset of Task Manager. It will use C++17 to collect system and process metrics from `/proc`, calculate CPU and memory values, and run a background sampler on a one-second interval. The backend will publish immutable, synchronized snapshots and expose them as JSON over a plain HTTP server bound only to `127.0.0.1:8080`. Vendored cpp-httplib and nlohmann/json will provide the local HTTP and JSON layers, while CMake, GCC or Clang, CTest, and standard Linux/POSIX libraries will support an offline build and test workflow.
 
-The target machine has four CPU cores, 16 GB of RAM, more than 200 GB of free disk, GCC, Clang, CMake, Chrome, and Playwright. It has no internet access, GPU, Docker, apt-get, or native desktop toolkits. These are reported environment characteristics, not verified compatibility results.
+The browser dashboard will be implemented with plain HTML, CSS, and JavaScript, plus the Canvas API, with no frontend framework or native desktop toolkit. It will show overview cards, per-core and total CPU usage, memory and swap details, a CPU history graph, and a searchable, sortable process table with process details. JavaScript will poll the snapshot API every two seconds, maintain a 60-sample session history, and support pause/resume and live, stale, paused, and disconnected states. The architecture separates Linux collectors, the background sampler and snapshot store, the HTTP/JSON server, and the browser UI. The project is designed for an offline target with GCC, Clang, CMake, Chrome, and no Docker, package manager, GPU, or internet access.
 
 ## Proposed architecture
 
