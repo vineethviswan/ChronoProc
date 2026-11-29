@@ -1,9 +1,9 @@
 ---
-goal: "Plan an offline Linux process monitor with a C++ backend and browser dashboard"
+goal: "Plan ChronoProc, an offline Linux process-tree and metrics engine with a C++ backend and browser dashboard"
 version: "1.0"
 date_created: "2026-11-24"
 status: "Planned"
-tags: [architecture, design, linux, cpp]
+tags: [architecture, design, linux, cpp, process-tree, benchmarks]
 ---
 
 # Introduction
@@ -12,9 +12,13 @@ tags: [architecture, design, linux, cpp]
 
 **Status:** Planned. This document describes the intended implementation; the application and its dependencies are not yet provided.
 
-Process Monitor is a planned, read-only Linux system-monitoring dashboard and a local alternative to a subset of Task Manager. It will use C++17 to collect system and process metrics from `/proc`, calculate CPU and memory values, and run a background sampler on a one-second interval. The backend will publish immutable, synchronized snapshots and expose them as JSON over a plain HTTP server bound only to `127.0.0.1:8080`. Vendored cpp-httplib and nlohmann/json will provide the local HTTP and JSON layers, while CMake, GCC or Clang, CTest, and standard Linux/POSIX libraries will support an offline build and test workflow.
+ChronoProc is a planned, offline Linux process-tree and metrics engine with a read-only browser dashboard. The core is a bounded in-memory time-series store that turns `/proc` observations into a consistent sequence of system and process snapshots. It will track process identity across PID reuse, detect exits and starts, preserve process ancestry, and associate CPU, memory, command-line, and state changes with the correct process. This is the difficult part: under thousands of rapidly changing processes, it must remain coherent even when a process disappears or its PID is reused between reads.
 
-The browser dashboard will be implemented with plain HTML, CSS, and JavaScript, plus the Canvas API, with no frontend framework or native desktop toolkit. It will show overview cards, per-core and total CPU usage, memory and swap details, a CPU history graph, and a searchable, sortable process table with process details. JavaScript will poll the snapshot API every two seconds, maintain a 60-sample session history, and support pause/resume and live, stale, paused, and disconnected states. The architecture separates Linux collectors, the background sampler and snapshot store, the HTTP/JSON server, and the browser UI. The project is designed for an offline target with GCC, Clang, CMake, Chrome, and no Docker, package manager, GPU, or internet access.
+C++17 will implement the Linux collectors, delta calculations, process-lifecycle tracking, snapshot store, and HTTP API. The implementation will run a one-second sampler and serve immutable snapshots plus process history over a plain HTTP server bound only to `127.0.0.1:8080`. Vendored cpp-httplib and nlohmann/json provide the HTTP and JSON layers; CMake, GCC or Clang, CTest, and standard Linux/POSIX libraries provide the offline build and test workflow.
+
+The browser dashboard is a thin presentation layer over the ChronoProc engine. Plain HTML, CSS, JavaScript, and the Canvas API will display overview cards, per-core and total CPU usage, memory and swap details, a CPU graph, and a searchable, sortable process table. JavaScript will poll the snapshot API every two seconds, maintain a 60-sample session history, and support pause/resume and live, stale, paused, and disconnected states.
+
+ChronoProc will keep a 60-second rolling store of complete snapshots, so a process's recent state and ancestry can be correlated rather than independently sampled by browser requests. It is intended to handle at least 5,000 live process records per sample and repeated PID/parent transitions. Correctness will be checked with deterministic parser fixtures, lifecycle and PID-reuse tests, a synthetic 5,000-process benchmark, and reference comparisons: aggregate CPU must remain within two percentage points and memory within 64 MiB of Linux tools such as `top` and `free` under matched workloads.
 
 ## Proposed architecture
 
@@ -30,16 +34,21 @@ Linux machine
 +-------------------------------------------------------------+
 | C++17 application, listening on 127.0.0.1                  |
 |                                                             |
-| HTTP/API layer           Latest shared snapshot             |
-| cpp-httplib              System and process metrics         |
-| nlohmann/json                       ^                       |
-|                                     |                       |
-|                          Background sampler                 |
-|                          Reads /proc periodically           |
+| HTTP/API layer           ChronoProc snapshot store          |
+| cpp-httplib              60 immutable rolling snapshots     |
+| nlohmann/json           Lifecycle and process-tree state    |
+|                               ^                             |
+|                    +----------+----------+                  |
+|                    | Background sampler   |                  |
+|                    | /proc readers        |                  |
+|                    | Delta calculations   |                  |
+|                    | PID/start-time identity|                 |
+|                    | ancestry transitions |                  |
+|                    +----------------------+                  |
 +-------------------------------------------------------------+
 ```
 
-The sampler collects data independently of browser requests. Each request gets the latest complete snapshot, so opening the dashboard does not trigger a fresh scan for every request.
+The sampler collects data independently of browser requests. Linux collections are normalized into complete immutable snapshots, and each snapshot is compared with the previous snapshot before publication. Process identity uses PID plus process start time; only the pair may establish that CPU and lifecycle data belong to the same process. The snapshot store retains a bounded 60-second history and synchronizes readers without holding locks during `/proc` collection.
 
 ## Suggested project structure
 
@@ -78,6 +87,9 @@ These are planned paths; the application and vendored libraries have not yet bee
 - **REQ-008**: CPU values that cannot be calculated, including during the first sample, are unavailable rather than zero. Display unavailable values as `N/A`.
 - **REQ-009**: Define process CPU usage so 100% represents one fully utilized logical CPU; a multithreaded process can exceed 100%.
 - **REQ-010**: Calculate estimated used RAM as total RAM minus available RAM. Show swap as not configured when total swap is zero.
+- **REQ-011**: Identify a process instance by the pair of PID and `/proc/<pid>/stat` start time. Never carry CPU, memory, command-line, or ancestry history to a different instance that reused the PID.
+- **REQ-012**: Retain the latest 60 complete snapshots in memory and track starts, exits, and parent/child transitions only from consecutive observations of the same process population.
+- **REQ-013**: Preserve process ancestry for all readable processes, where parent PID and process identity are available. Mark missing or unreadable ancestry as unavailable rather than inferring a relationship.
 
 ### Platform, security, and operational constraints
 
@@ -110,11 +122,11 @@ The backend uses plain HTTP only on loopback; TLS, compression, and other option
 
 ### Architecture
 
-The browser requests static assets and polls the latest JSON snapshot from the same local origin. The C++ process has four responsibilities:
+The browser requests static assets and polls the latest JSON snapshot from the same local origin. The C++ ChronoProc engine has four responsibilities:
 
 1. **Linux collectors** read system and process data from `/proc`, resolving user information through the operating system where possible.
-2. **Sampler** runs in a background thread, compares consecutive samples, and creates a complete immutable snapshot.
-3. **Snapshot store** synchronizes publication and reads so HTTP handlers see one consistent snapshot without holding a lock during Linux collection.
+2. **Sampler and lifecycle tracker** run in a background thread, compare consecutive samples, and create complete immutable snapshots. It treats PID/start-time identity and parent relationships as first-class state.
+3. **Snapshot store** retains 60 complete snapshots, synchronizes publication and reads, and exposes a consistent latest view without holding a lock during Linux collection.
 4. **HTTP server** serves the page and snapshot using cpp-httplib; nlohmann/json serializes the response.
 
 The frontend draws the graph locally and applies search and sorting to the received snapshot. A selected process is identified by PID and process start time, so PID reuse does not silently select a different process.
@@ -148,13 +160,13 @@ Each phase depends on completion of the preceding phase unless a task explicitly
 ### Implementation Phase 2
 
 - **GOAL-002**: Collect accurate system and process samples without requiring elevated permissions.
-- **Completion criterion**: Automated collector tests pass, and a target-machine sample shows valid available metrics and handles missing process data.
+- **Completion criterion**: Automated collector tests pass; a target-machine sample handles missing process data; process identity, CPU data, and ancestry remain correct across PID reuse and process churn.
 
 | Task | Description | Completed | Date |
 |------|-------------|-----------|------|
 | TASK-004 | Implement system readers and parsing in `src/linux/` for `/proc/stat` and `/proc/meminfo`, including per-core metrics and unavailable values. | | |
 | TASK-005 | Implement process enumeration and parsing in `src/linux/`, including process identity, CPU ticks, state, user, resident memory, and command line. Handle process exit, permission failures, and names containing spaces or parentheses. | | |
-| TASK-006 | Implement CPU delta calculations and the one-second sampler in `src/monitoring/`. Use monotonic elapsed time, detect process reuse and counter resets, and publish synchronized complete snapshots. | | |
+| TASK-006 | Implement CPU delta calculations and the one-second sampler in `src/monitoring/`. Use monotonic elapsed time, detect process reuse and counter resets, track PID/start-time identity and parent relationships, and publish synchronized complete snapshots. | | |
 
 ### Implementation Phase 3
 
@@ -253,6 +265,9 @@ These are planned files and directories, not a claim that implementation already
 - **TEST-004**: Test process CPU calculations with first samples, multicore usage above 100%, PID reuse, counter reset, and nonpositive elapsed time.
 - **TEST-005**: Test that snapshots remain coherent across concurrent publication and reads, and that failed samples do not overwrite a successful snapshot.
 - **TEST-006**: Test API response shape, unavailable/null values, initial HTTP 503, asset restrictions, invalid hosts, and safe serialization of invalid text.
+- **TEST-013**: Replay deterministic synthetic process populations containing at least 5,000 records, rapid PID reuse, process exits and starts, parent changes, and disappearing entries. Assert that no metric or lineage is transferred to a different PID/start-time instance.
+- **TEST-014**: Benchmark snapshot generation and history publication with 5,000 synthetic process records at a one-second cadence. Record collection, normalization, store publication, and JSON serialization time; a sample generation cycle must fit within the one-second interval on the target.
+- **TEST-015**: Compare 30 matched aggregate CPU and memory observations against `top -b -n2 -d1` and `free -b`. Aggregate CPU must differ by no more than two percentage points and memory by no more than 64 MiB; record the reference tool versions and target load.
 
 ### Manual testing on the target
 
@@ -270,6 +285,7 @@ These are planned files and directories, not a claim that implementation already
 3. Automated tests pass, and manual tests TEST-007 through TEST-012 are completed with results recorded.
 4. Missing permissions, exited processes, invalid data, and server failures are surfaced without crashes or fabricated readings.
 5. Third-party licenses and verified build, run, test, and troubleshooting instructions are included.
+6. The lifecycle tests TEST-013 through TEST-015 pass: no metric or lineage is transferred across process instances, 5,000-process samples stay within one second, aggregate CPU stays within two percentage points of `top`, and memory stays within 64 MiB of `free`.
 
 ## 7. Risks & Assumptions
 
@@ -277,7 +293,7 @@ These are planned files and directories, not a claim that implementation already
 - **RISK-002**: `/proc` permissions, containerization, or host configuration may limit process visibility or change which system is observed.
 - **RISK-003**: Process names and command lines may be sensitive or malformed. Loopback-only access limits exposure but does not authenticate other local users.
 - **RISK-004**: The screenshot does not establish that the browser and backend share the same loopback network namespace; verify this before implementation.
-- **RISK-005**: A large process count may increase collection time and response size. Measure responsiveness on the target before adding complexity.
+- **RISK-005**: A process count of 5,000 or more may increase collection time, ancestry memory, and JSON response size. Validate the benchmark, bound history storage, and reduce work before HTTP publication if the one-second cadence is missed.
 - **RISK-006**: The estimate may change if offline dependencies, browser access, AI-generated code, or review iterations need additional work.
 - **ASSUMPTION-001**: A source archive can be uploaded to the Linux machine, and the user may run a local executable and open a browser page.
 - **ASSUMPTION-002**: Default port 8080 is available; if not, the initial implementation reports the conflict rather than silently choosing another port.
